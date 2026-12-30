@@ -1,0 +1,376 @@
+# Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved
+# Modified by Suchen for HOI detection
+"""
+Train and eval functions used in main.py
+"""
+import math, random
+import sys
+from typing import Iterable
+import torch
+import utils.misc as utils
+from datasets import build_evaluator
+from utils.llm_text_supervision import LLMTextPriorProvider
+from fvcore.nn import FlopCountAnalysis, flop_count_table
+from clip.simple_tokenizer import SimpleTokenizer as _Tokenizer
+_tokenizer = _Tokenizer()
+
+
+def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
+                    data_loader: Iterable, optimizer: torch.optim.Optimizer,
+                    device: torch.device, epoch: int, max_norm: float = 0, 
+                    dataset_file: str = "", consider_all_hois: bool = False, description_file_path: str = "",
+                    llm_text_provider: LLMTextPriorProvider = None):
+    model.train()
+    criterion.train()
+    metric_logger = utils.MetricLogger(delimiter="  ")
+    metric_logger.add_meter('lr', utils.SmoothedValue(window_size=1, fmt='{value:.6f}'))
+    metric_logger.add_meter('class_error', utils.SmoothedValue(window_size=1, fmt='{value:.2f}'))
+    header = 'Epoch: [{}]'.format(epoch)
+    print_freq = 10
+
+    detector = model.module if hasattr(model, "module") else model
+    class_data = (detector.car.class_index if detector.car is not None else
+                  get_hoi_descriptions(dataset_file, description_file_path))
+
+    for images, targets in metric_logger.log_every(data_loader, print_freq, header):
+        images, targets, texts, entries = prepare_inputs(images, targets, data_loader, device, class_data)
+        if consider_all_hois:
+            texts, entries = prepare_text_inputs(model, evaluation_texts(data_loader.dataset), device, class_data)
+        # images.tensors:torch.Size([8, 3, 320, 480]); images.mask: torch.Size([8, 320, 480])
+        img_sizes = torch.stack([targets[z]['size'] for z in range(len(targets))], dim=0)
+        
+        # Prepare llm_text_feats for i-CoT text supervision
+        llm_text_feats = None
+        if llm_text_provider is not None and llm_text_provider.is_available():
+            llm_text_feats = llm_text_provider.build_batch_targets(targets)
+        
+        class_inputs = {"car_indices": entries} if detector.car is not None else {"hoi_descriptions_tree_emb": entries}
+        outputs = model(images.tensors, texts, images.mask, img_sizes, llm_text_feats=llm_text_feats, **class_inputs)
+        loss_dict, indices = criterion(outputs, targets)
+        
+        # Add i-CoT loss if present in outputs
+        if 'i_cot_loss' in outputs:
+            loss_dict['loss_i_cot'] = outputs['i_cot_loss']
+        
+        weight_dict = criterion.weight_dict
+        losses = sum(loss_dict[k] * weight_dict[k] for k in loss_dict.keys() if k in weight_dict)
+
+        # reduce losses over all GPUs for logging purposes
+        loss_dict_reduced = utils.reduce_dict(loss_dict)
+        loss_dict_reduced_unscaled = {f'{k}_unscaled': v for k, v in loss_dict_reduced.items()}
+        loss_dict_reduced_scaled = {k: v * weight_dict[k] for k, v in loss_dict_reduced.items() if k in weight_dict}
+        losses_reduced_scaled = sum(loss_dict_reduced_scaled.values())
+
+        loss_value = losses_reduced_scaled.item()
+
+        if not math.isfinite(loss_value):
+            print("Loss is {}, stopping training".format(loss_value))
+            print(loss_dict_reduced)
+            sys.exit(1)
+
+        optimizer.zero_grad()
+        losses.backward()
+        if max_norm > 0:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm)
+        optimizer.step()
+
+        metric_logger.update(loss=loss_value, **loss_dict_reduced_scaled, **loss_dict_reduced_unscaled)
+        metric_logger.update(class_error=loss_dict_reduced['class_error'])
+        metric_logger.update(lr=optimizer.param_groups[0]["lr"])
+    # gather the stats from all processes
+    metric_logger.synchronize_between_processes()
+    print("Averaged stats:", metric_logger)
+    return {k: meter.global_avg for k, meter in metric_logger.meters.items()}
+
+
+@torch.no_grad()
+def evaluate(model, postprocessors, criterion, data_loader, device, args):
+    model.eval()
+    criterion.eval()
+
+    metric_logger = utils.MetricLogger(delimiter="  ")
+    metric_logger.add_meter('class_error', utils.SmoothedValue(window_size=1, fmt='{value:.2f}'))
+    header = 'Test:'
+
+    # Build evaluator
+    evaluator = build_evaluator(args)
+    class_data = (model.car.class_index if model.car is not None else
+                  get_hoi_descriptions(args.dataset_file, args.description_file_path))
+    text_tokens, entries = prepare_text_inputs(model, evaluation_texts(data_loader.dataset), device, class_data)
+    if model.car is None:
+        class_inputs = {"hoi_descriptions_tree_emb": entries, "encoded_text": model.encode_text(text_tokens)}
+    else:
+        class_inputs = {"car_indices": entries}
+
+    # Inference
+    for images, targets in metric_logger.log_every(data_loader, 10, header):
+        images = images.to(device)
+        targets = [{k: v.to(device) if k != "hois" else v for k, v in t.items()} for t in targets]
+        
+        img_sizes = torch.stack([t["size"] for t in targets])
+        outputs = model(images.tensors, text_tokens, images.mask, img_sizes, **class_inputs)
+        loss_dict, indices = criterion(outputs, targets)
+        weight_dict = criterion.weight_dict
+
+        # if args.vis_outputs:
+        #     visualizer = Visualizer(args)
+        #     # visualizer.visualize_preds(resized_img, targets, outputs)
+        #     visualizer.visualize_attention(resized_img, targets, outputs)
+
+        # reduce losses over all GPUs for logging purposes
+        loss_dict_reduced = utils.reduce_dict(loss_dict)
+        loss_dict_reduced_scaled = {k: v * weight_dict[k] for k, v in loss_dict_reduced.items() if k in weight_dict}
+        loss_dict_reduced_unscaled = {f'{k}_unscaled': v for k, v in loss_dict_reduced.items()}
+        metric_logger.update(loss=sum(loss_dict_reduced_scaled.values()), **loss_dict_reduced_scaled, **loss_dict_reduced_unscaled)
+        metric_logger.update(class_error=loss_dict_reduced['class_error'])
+        
+        results = {int(targets[i]['image_id']): postprocessors(
+            {'pred_logits': outputs['logits_per_hoi'][i], 'pred_boxes': outputs['pred_boxes'][i], 'box_scores': outputs['box_scores'][i]},
+            targets[i]['orig_size'],
+            data_loader.dataset.text_mapper
+        ) for i in range(len(images.tensors))}
+
+        evaluator.update(results)
+
+    # gather the stats from all processes
+    metric_logger.synchronize_between_processes()
+    print("Averaged stats:", metric_logger)
+
+    evaluator.save_preds()
+    # accumulate predictions from all images
+    evaluator.accumulate()
+    evaluator.summarize(args.epoch)
+    stats = {k: meter.global_avg for k, meter in metric_logger.meters.items()}
+    if args.eval_subset:
+        from datasets.swig import key_idxs
+        import numpy as np
+        print("all APs:", evaluator.swig_ap[np.asarray(key_idxs)])
+        print("mean AP:", np.mean(evaluator.swig_ap[np.asarray(key_idxs)]))
+    return stats, evaluator
+
+
+def prepare_inputs(images, targets, data_loader, device,  hoi_tree_emb):
+    """Prepare model inputs."""
+    # image inputs
+    images = images.to(device)
+    targets = [{k: v.to(device) if k != "hois" else v for k, v in t.items()} for t in targets]
+
+    # text inputs
+    sot_token = _tokenizer.encoder["<|startoftext|>"]
+    eot_token = _tokenizer.encoder["<|endoftext|>"]
+
+    texts = []
+    text_inputs = []
+    unique_hois = set()
+    tree_emb = []
+
+    for t in targets:
+        for hoi in t["hois"]:
+            # Ensure all texts are unique (no duplicates).
+            hoi_id = hoi["hoi_id"]
+            if hoi_id in unique_hois:
+                continue
+            else:
+                unique_hois.add(hoi_id)
+            action_text, object_text = hoi["text"]
+            
+            hoi_name = " ".join(hoi["text"])
+
+            tree_emb.append(hoi_tree_emb[hoi_name.replace("_", " ")])
+
+            ## <action, object>
+            action_token = _tokenizer.encode(action_text.replace("_", " "))
+            object_token = _tokenizer.encode(object_text.replace("_", " "))
+
+            action_token = torch.as_tensor([sot_token] + action_token, dtype=torch.long).to(device)
+            object_token = torch.as_tensor(object_token + [eot_token], dtype=torch.long).to(device)
+            texts.append([action_token, object_token])
+            # text_inputs.append(action_text + " " + object_text)
+
+    # [specific for HICO-DET], load related hois based on the targets in mini-batch
+    if hasattr(data_loader.dataset, 'object_to_related_hois') and hasattr(data_loader.dataset, 'action_to_related_hois'):
+        object_to_related_hois = data_loader.dataset.object_to_related_hois
+        action_to_related_hois = data_loader.dataset.action_to_related_hois
+
+        related_texts = []
+        related_tree_emb = []
+        related_text_inputs = []
+        unique_actions = set()
+        unique_objects = set()
+        unique_related_hois = set()
+        for t in targets:
+            for hoi in t["hois"]:
+                hoi_id = hoi["hoi_id"]
+                query_action_text, query_object_text = hoi["text"]
+                if query_action_text in unique_actions or query_object_text in unique_objects:
+                    continue
+                else:
+                    unique_actions.add(query_action_text)
+                    unique_objects.add(query_object_text)
+
+                related_hois = action_to_related_hois[query_action_text]
+                for hoi in related_hois:
+                    hoi_id = hoi["hoi_id"]
+                    if hoi_id in unique_hois:
+                        continue
+                    if hoi_id in unique_related_hois:
+                        continue
+                    else:
+                        unique_related_hois.add(hoi_id)
+
+                    action_text, object_text = hoi["text"]
+                    action_token = _tokenizer.encode(action_text.replace("_", " "))
+                    object_token = _tokenizer.encode(object_text.replace("_", " "))
+                    action_token = torch.as_tensor([sot_token] + action_token, dtype=torch.long).to(device)
+                    object_token = torch.as_tensor(object_token + [eot_token], dtype=torch.long).to(device)
+                    related_texts.append([action_token, object_token])
+                    related_text_inputs.append(action_text + " " + object_text)
+                    ## hoi descriptions
+                    hoi_name = " ".join([action_text, object_text])
+                    related_tree_emb.append(hoi_tree_emb[hoi_name.replace("_", " ")])
+
+                related_hois = object_to_related_hois[query_object_text]
+                for hoi in related_hois:
+                    hoi_id = hoi["hoi_id"]
+                    if hoi_id in unique_hois:
+                        continue
+                    if hoi_id in unique_related_hois:
+                        continue
+                    else:
+                        unique_related_hois.add(hoi_id)
+
+                    action_text, object_text = hoi["text"]
+                    action_token = _tokenizer.encode(action_text.replace("_", " "))
+                    object_token = _tokenizer.encode(object_text.replace("_", " "))
+                    action_token = torch.as_tensor([sot_token] + action_token, dtype=torch.long).to(device)
+                    object_token = torch.as_tensor(object_token + [eot_token], dtype=torch.long).to(device)
+                    related_texts.append([action_token, object_token])
+                    related_text_inputs.append(action_text + " " + object_text)
+                    ## hoi descriptions
+                    hoi_name = " ".join([action_text, object_text])
+                    related_tree_emb.append(hoi_tree_emb[hoi_name.replace("_", " ")])
+
+        texts.extend(related_texts)
+        tree_emb.extend(related_tree_emb)
+
+    return images, targets, texts, tree_emb
+
+
+def evaluation_texts(dataset):
+    pairs = dataset.dataset_texts
+    if len(pairs) and isinstance(pairs[0], str):
+        # Some SWIG loaders expose descriptions and map their columns to HOI IDs.
+        pairs = []
+        for column in range(len(dataset.dataset_texts)):
+            hoi = SWIG_INTERACTIONS[dataset.text_mapper[column]]
+            pairs.append((SWIG_ACTIONS[hoi["action_id"]]["name"],
+                          SWIG_CATEGORIES[hoi["object_id"]]["name"]))
+    return pairs
+
+
+@torch.no_grad()
+def prepare_text_inputs(model, texts, device, hoi_tree_emb):
+    sot_token = _tokenizer.encoder["<|startoftext|>"]
+    eot_token = _tokenizer.encoder["<|endoftext|>"]
+
+    text_tokens = []
+    tree_emb = []
+    for action_text, object_text in texts:
+        hoi_name = " ".join([action_text.replace(" ", "_"), object_text])
+  
+        ## <action, object>
+        action_token = _tokenizer.encode(action_text.replace("_", " "))
+        object_token = _tokenizer.encode(object_text.replace("_", " "))
+        action_token = torch.as_tensor([sot_token] + action_token, dtype=torch.long).to(device)
+        object_token = torch.as_tensor(object_token + [eot_token], dtype=torch.long).to(device)
+        text_tokens.append([action_token, object_token])
+
+        tree_emb.append(hoi_tree_emb[hoi_name.replace("_", " ")])
+
+    return text_tokens, tree_emb
+
+
+def get_flop_stats(model, data_loader):
+    """
+    Compute the gflops for the current model given the config.
+    Args:
+        model (model): model to compute the flop counts.
+        cfg (CfgNode): configs. Details can be found in
+            slowfast/config/defaults.py
+        is_train (bool): if True, compute flops for training. Otherwise,
+            compute flops for testing.
+    Returns:
+        float: the total number of gflops of the given model.
+    """
+    inputs = _get_model_analysis_input(data_loader)
+    flops = FlopCountAnalysis(model, inputs)
+    print("Total FLOPs(G)", flops.total() / 1e9)
+    print(flop_count_table(flops, max_depth=4, show_param_shapes=False))
+    return flops
+
+
+def _get_model_analysis_input(data_loader):
+    for images, targets in data_loader:
+        images, targets, texts = prepare_inputs(images, targets, "cuda")
+        inputs = (images.tensors, texts, images.mask)
+        return inputs
+
+
+from datasets.swig_v1_categories import SWIG_ACTIONS, SWIG_CATEGORIES, SWIG_INTERACTIONS
+from datasets.hico_categories import HICO_INTERACTIONS
+import json
+
+def get_hoi_descriptions(dataset_name, description_file_path):
+    '''
+    return: Dict {hoi_id: List[hoi-description1, ...]}
+    '''
+    res = {}
+    # assert dataset_name in description_file_path
+
+    with open(description_file_path, "r") as f:
+        hoi_descriptions = json.load(f)
+
+    # with open(description_file_path, "r") as f:
+    #     hoi_descriptions = json.load(f)
+    
+    # if "swig" in dataset_name:
+    #     for hoi in SWIG_INTERACTIONS:
+    #         res[hoi["name"]] = hoi_descriptions[hoi["name"]]
+    # else:
+    #     for hoi in HICO_INTERACTIONS:
+    #         hoi_name = " ".join([hoi["action"], hoi["object"]])
+    #         res[hoi_name] = hoi_descriptions[hoi_name.replace("_", ' ')]
+    return hoi_descriptions
+    
+''' deprecated, text
+def prepare_inputs(images, targets, device):
+    """Prepare model inputs."""
+    images = images.to(device)
+    targets = [{k: v.to(device) if k != "hois" else v for k, v in t.items()} for t in targets]
+
+    sot_token = _tokenizer.encoder["<|startoftext|>"]
+    eot_token = _tokenizer.encoder["<|endoftext|>"]
+
+    texts = []
+    text_inputs = []
+    unique_hois = set()
+
+    for t in targets:
+        for hoi in t["hois"]:
+            # Ensure all texts are unique (no duplicates).
+            hoi_id = hoi["hoi_id"]
+            if hoi_id in unique_hois:
+                continue
+            else:
+                unique_hois.add(hoi_id)
+            action_text, object_text = hoi["text"]
+            action_token = _tokenizer.encode(action_text.replace("_", " "))
+            object_token = _tokenizer.encode(object_text.replace("_", " "))
+
+            action_token = torch.as_tensor([sot_token] + action_token, dtype=torch.long).to(device)
+            object_token = torch.as_tensor(object_token + [eot_token], dtype=torch.long).to(device)
+            texts.append([action_token, object_token])
+            text_inputs.append(action_text + " " + object_text)
+
+    return images, targets, texts
+'''
